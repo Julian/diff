@@ -14,16 +14,34 @@ from diff._builtins import BUILTIN_FALLBACKS, BUILTIN_REGISTRY
 from diff._differences import DifferentTypes, Unequal
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterator, Mapping
+    from typing import Protocol
 
-    from diff._protocols import Diffable, Difference, Implementation
+    from diff._protocols import Difference, Implementation
 
-#: Which pairs of objects we are part-way through diffing, so that
-#: objects which contain themselves terminate instead of blowing the
-#: stack -- a pair already in progress has no *new* difference to
-#: report. Plain `==` simply raises `RecursionError` here, so this is
-#: one of the few places we manage better than Python itself.
-_IN_PROGRESS: ContextVar[frozenset[tuple[int, int]]] = ContextVar(
+    class _TotalDiffable[D_co: Difference](Protocol):
+        """
+        A `Diffable` whose `__diff__` never declines with `NotImplemented`.
+        """
+
+        def __diff__(self, other: Any) -> D_co | None: ...
+
+
+#: The `Differ` currently running on this task/thread, so custom
+#: `__diff__` implementations calling the default `diff` automatically
+#: inherit `strict_types` and custom registrations/fallbacks.
+_ACTIVE_DIFFER: ContextVar[Differ | None] = ContextVar(
+    "active differ",
+    default=None,
+)
+
+#: Which `(differ, one, two)` triples we are part-way through diffing,
+#: so that objects which contain themselves terminate instead of blowing
+#: the stack -- a pair already in progress for the same `Differ` has no
+#: *new* difference to report. Plain `==` simply raises `RecursionError`
+#: here, so this is one of the few places we manage better than Python
+#: itself.
+_IN_PROGRESS: ContextVar[frozenset[tuple[int, int, int]]] = ContextVar(
     "in progress",
     default=frozenset(),
 )
@@ -65,7 +83,7 @@ class Differ:
     @overload
     def __call__[D: Difference](
         self,
-        one: Diffable[D],
+        one: _TotalDiffable[D],
         two: Any,
     ) -> D | None: ...
 
@@ -81,6 +99,10 @@ class Differ:
             why the two differ, or `None` if they do not
 
         """
+        active = _ACTIVE_DIFFER.get()
+        if self is diff and active is not None and active is not self:
+            return active(one, two)
+
         if one is two:
             return None
 
@@ -88,15 +110,17 @@ class Differ:
             return DifferentTypes(one=one, two=two)
 
         in_progress = _IN_PROGRESS.get()
-        pair = id(one), id(two)
+        pair = id(self), id(one), id(two)
         if pair in in_progress:
             return None
 
-        token = _IN_PROGRESS.set(in_progress | {pair})
+        active_token = _ACTIVE_DIFFER.set(self)
+        progress_token = _IN_PROGRESS.set(in_progress | {pair})
         try:
             return self._difference(one, two)
         finally:
-            _IN_PROGRESS.reset(token)
+            _IN_PROGRESS.reset(progress_token)
+            _ACTIVE_DIFFER.reset(active_token)
 
     def _difference(self, one: Any, two: Any) -> Difference | None:
         """
@@ -167,41 +191,59 @@ class Differ:
         sides = [(one, two, False), (two, one, True)]
         if _reflected_first(one, two):
             sides.reverse()
+        for first, second, reverse in sides:
+            implementation = _protocol(first)
+            if implementation is not None:
+                yield implementation, first, second, reverse
 
-        lookups = (_protocol, self._registered, self._fallback)
-        for lookup in lookups:
-            for first, second, reverse in sides:
-                for implementation in lookup(first):
-                    yield implementation, first, second, reverse
+        registered_sides = [(one, two, False), (two, one, True)]
+        if self._registered_reflected_first(one, two):
+            registered_sides.reverse()
+        for first, second, reverse in registered_sides:
+            implementation = self._registered(first)
+            if implementation is not None:
+                yield implementation, first, second, reverse
 
-    def _registered(self, obj: Any) -> Iterator[Implementation]:
+        for implementation in self._fallbacks:
+            yield implementation, one, two, False
+
+    def _registered(self, obj: Any) -> Implementation | None:
         """
         Whatever is registered for the object's type, if anything is.
         """
         for klass in type(obj).__mro__:
             implementation = self._registry.get(klass)
             if implementation is not None:
-                yield implementation
-                return
+                return implementation
+        return None
 
-    def _fallback(self, obj: Any) -> Iterable[Implementation]:
+    def _registered_reflected_first(self, one: Any, two: Any) -> bool:
         """
-        Every fallback, which are tried for objects of any type.
+        Should the second object's registered implementation go first?
+
+        Mirrors `_reflected_first` for externally registered types: a
+        subclass with its own registration goes before its parent.
         """
-        return self._fallbacks
+        one_type, two_type = type(one), type(two)
+        return (
+            two_type is not one_type
+            and issubclass(two_type, one_type)
+            and self._registered(two) is not self._registered(one)
+        )
 
 
 #: Diff two objects using sane defaults.
 diff = Differ()
 
 
-def _protocol(obj: Any) -> Iterator[Implementation]:
+def _protocol(obj: Any) -> Implementation | None:
     """
     The object's own `__diff__`, looked up on its type as is proper.
     """
     method = getattr(type(obj), "__diff__", None)
     if method is not None:
-        yield lambda differ, one, two: method(one, two)
+        return lambda differ, one, two: method(one, two)
+    return None
 
 
 def _reflected_first(one: Any, two: Any) -> bool:
@@ -251,7 +293,11 @@ def eq_from_diff[C: type[Any]](cls: C) -> C:
         raise TypeError(message)
 
     def __eq__(self: Any, other: Any) -> Any:
-        difference = self.__diff__(other)
+        token = _ACTIVE_DIFFER.set(None)
+        try:
+            difference = self.__diff__(other)
+        finally:
+            _ACTIVE_DIFFER.reset(token)
         if difference is NotImplemented:
             return NotImplemented
         return difference is None

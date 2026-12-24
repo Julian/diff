@@ -1,6 +1,8 @@
-from collections import OrderedDict
+from collections import Counter, OrderedDict, UserList, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field as dataclass_field
 from textwrap import dedent
+from typing import NamedTuple
 
 from attrs import define, field, frozen
 import pytest
@@ -10,10 +12,12 @@ from diff import (
     Diffable,
     Differ,
     Difference,
+    DifferentOrder,
     DifferentTypes,
     Nested,
     OnlyInOne,
     OnlyInTwo,
+    Text,
     Uncommon,
     Unequal,
     diff,
@@ -154,6 +158,61 @@ class TestProtocol:
                 return Constant(explanation="nope")  # pragma: no cover
 
         assert diff(One, Two) == Unequal(one=One, two=Two)
+
+    def test_custom_diff_inherits_active_differ(self):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+            def __diff__(self, other):
+                if not isinstance(other, Box):
+                    return NotImplemented  # pragma: no cover
+                return diff(self.value, other.value)
+
+        assert diff(Box(1), Box(True)) is None
+        assert Differ(strict_types=True)(Box(1), Box(True)) == DifferentTypes(
+            one=1,
+            two=True,
+        )
+
+        class Widget:
+            pass
+
+        def widgets(differ, one, two):
+            return Constant(explanation="custom widget")
+
+        custom = diff.with_implementation(Widget, widgets)
+        explanation = custom(Box(Widget()), Box(Widget())).explain()
+        assert explanation == "custom widget"
+
+    def test_explicit_differ_inside_diff_is_not_overridden(self):
+        relaxed = Differ(strict_types=False)
+
+        class RelaxedBox:
+            def __init__(self, value):
+                self.value = value
+
+            def __diff__(self, other):
+                if not isinstance(other, RelaxedBox):
+                    return NotImplemented  # pragma: no cover
+                return relaxed(self.value, other.value)
+
+        strict = Differ(strict_types=True)
+        assert strict(RelaxedBox(1), RelaxedBox(True)) is None
+
+    def test_delegating_to_another_differ_does_not_hit_cycle_guard(self):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        inner = Differ()
+
+        def wrapper(differ, one, two):
+            return inner(one, two)
+
+        outer = diff.with_implementation(Box, wrapper)
+        one, two = Box(1), Box(2)
+        assert outer(one, two) == Unequal(one=one, two=two)
 
 
 class TestDiff:
@@ -323,6 +382,51 @@ class TestRegistry:
         ).with_implementation(Gadget, gadgets)
         assert differ(Gadget(), Gadget()).explain() == "gadget"
 
+    def test_a_registered_subclass_goes_before_its_parent(self):
+        class Widget:
+            pass
+
+        class Gadget(Widget):
+            pass
+
+        def widgets(differ, one, two):  # pragma: no cover
+            return OnlyInOne(value="widget")
+
+        def gadgets(differ, one, two):
+            return OnlyInOne(value="gadget")
+
+        differ = diff.with_implementation(
+            Widget,
+            widgets,
+        ).with_implementation(Gadget, gadgets)
+        assert differ(Widget(), Gadget()) == OnlyInTwo(value="gadget")
+
+    def test_an_inherited_registration_does_not_reverse_order(self):
+        class Widget:
+            pass
+
+        class Gadget(Widget):
+            pass
+
+        def widgets(differ, one, two):
+            return OnlyInOne(value=one)
+
+        differ = diff.with_implementation(Widget, widgets)
+        parent, child = Widget(), Gadget()
+        assert differ(parent, child) == OnlyInOne(value=parent)
+
+    def test_a_fallback_is_tried_once_per_pair(self):
+        calls = 0
+
+        def count(differ, one, two):
+            nonlocal calls
+            calls += 1
+            return NotImplemented
+
+        differ = diff.with_fallback(count)
+        assert differ(1, 2) == Unequal(one=1, two=2)
+        assert calls == 1
+
     def test_the_registry_is_not_mutated_in_place(self):
         class Widget:
             pass
@@ -458,6 +562,23 @@ class TestEqFromDiff:
     def test_the_class_is_returned(self):
         assert Version(1).number == 1
 
+    def test_eq_does_not_inherit_active_differ(self):
+        @eq_from_diff
+        class Wrapper:
+            def __init__(self, value):
+                self.value = value
+
+            def __diff__(self, other):
+                if not isinstance(other, Wrapper):
+                    return NotImplemented  # pragma: no cover
+                return diff(self.value, other.value)
+
+        class ChecksEq:
+            def __diff__(self, other):
+                return None if Wrapper(1) == Wrapper(True) else Constant("no")
+
+        assert Differ(strict_types=True)(ChecksEq(), ChecksEq()) is None
+
 
 @eq_from_diff
 class Version:
@@ -493,8 +614,57 @@ class TestStrings:
         assert diff("foo", "bar") == Unequal(one="foo", two="bar")
 
     def test_a_common_prefix_is_pointed_at(self):
-        explanation = diff("foobar", "foobaz").explain()
-        assert explanation == "'foobar' != 'foobaz' (differing at index 5)"
+        difference = diff("foobar", "foobaz")
+        assert difference == Text(one="foobar", two="foobaz")
+        assert difference.explain() == (
+            "'foobar' != 'foobaz' (differing at index 5)"
+        )
+
+    def test_a_string_prefix_of_another(self):
+        explanation = diff("foo", "foobar").explain()
+        assert explanation == "'foo' != 'foobar' (differing at index 3)"
+
+    def test_multiline_is_reversible(self):
+        one = "foo\nbar\nbaz"
+        two = "foo\nquux\nbaz"
+        assert diff(one, two).reversed() == diff(two, one)
+        assert diff(one, two).reversed().explain() == dedent(
+            """
+              foo
+            - quux
+            + bar
+              baz
+            """,
+        ).strip("\n")
+
+    def test_single_line_trailing_newline(self):
+        explanation = diff("foo\n", "foo").explain()
+        assert explanation == "'foo\\n' != 'foo' (differing at index 3)"
+
+    def test_multiline_trailing_newline(self):
+        assert diff("a\nb\n", "a\nb").explain() == dedent(
+            """
+              'a\\n'
+            - 'b\\n'
+            ?   --
+            + 'b'
+            """,
+        ).strip("\n")
+
+    def test_multiline_line_endings(self):
+        explanation = diff("a\r\nb", "a\nb").explain()
+        assert "- 'a\\r\\n'" in explanation
+        assert "+ 'a\\n'" in explanation
+
+    def test_str_subclass_with_custom_eq_and_same_text(self):
+        class WeirdStr(str):  # noqa: PLW1641
+            __slots__ = ()
+
+            def __eq__(self, other):
+                return self is other
+
+        one, two = WeirdStr("foo"), WeirdStr("foo")
+        assert diff(one, two) == Unequal(one=one, two=two)
 
     def test_equal(self):
         # a distinct object, so we don't just short-circuit on identity
@@ -508,6 +678,11 @@ class TestStrings:
 
     def test_bytes_are_left_whole(self):
         assert diff(b"ab", b"ax") == Unequal(one=b"ab", two=b"ax")
+
+    def test_memoryview_is_left_whole(self):
+        one, two = memoryview(b"ab"), memoryview(b"ax")
+        assert diff(one, two) == Unequal(one=one, two=two)
+        assert diff(memoryview(b"ab"), b"ab") is None
 
 
 class TestMappings:
@@ -535,6 +710,79 @@ class TestMappings:
 
     def test_differing_mapping_types(self):
         assert diff({"a": 1}, OrderedDict(a=1)) is None
+
+    def test_strict_types_distinguishes_keys(self):
+        strict = Differ(strict_types=True)
+        difference = strict({1: "a"}, {True: "a"})
+        assert difference == Nested(
+            differences=[
+                ("[1]", OnlyInOne(value="a")),
+                ("[True]", OnlyInTwo(value="a")),
+            ],
+        )
+        assert strict({1: "a"}, {1: "b"}).explain() == "[1]: 'a' != 'b'"
+        assert strict({1: "a"}, {1: "a"}) is None
+
+
+class TestOrderedDict:
+    def test_equal_same_order(self):
+        one = OrderedDict([("a", 1), ("b", 2)])
+        two = OrderedDict([("a", 1), ("b", 2)])
+        assert diff(one, two) is None
+
+    def test_different_order(self):
+        one = OrderedDict([("a", 1), ("b", 2)])
+        two = OrderedDict([("b", 2), ("a", 1)])
+        difference = diff(one, two)
+        assert difference == DifferentOrder(one=("a", "b"), two=("b", "a"))
+        assert difference.explain() == (
+            "different order: ['a', 'b'] != ['b', 'a']"
+        )
+
+    def test_differing_values_reported_before_order(self):
+        one = OrderedDict([("a", 1), ("b", 2)])
+        two = OrderedDict([("b", 3), ("a", 1)])
+        assert diff(one, two).explain() == "['b']: 2 != 3"
+
+    def test_against_plain_dict_ignores_order(self):
+        one = OrderedDict([("a", 1), ("b", 2)])
+        assert diff(one, {"b": 2, "a": 1}) is None
+
+    def test_against_non_mapping(self):
+        one = OrderedDict([("a", 1)])
+        assert diff(one, 12) == Unequal(one=one, two=12)
+
+
+class TestCounter:
+    def test_missing_keys_equal_zero(self):
+        assert diff(Counter(a=0), Counter()) is None
+        assert diff(Counter(), Counter(a=0)) is None
+
+    def test_differing_counts(self):
+        assert diff(Counter(a=2), Counter(a=1)).explain() == "['a']: 2 != 1"
+
+    def test_missing_nonzero_key(self):
+        assert diff(Counter(a=2), Counter()).explain() == "['a']: 2 != 0"
+        assert diff(Counter(), Counter(a=2)).explain() == "['a']: 0 != 2"
+
+    def test_against_plain_dict_does_not_ignore_zeros(self):
+        difference = diff(Counter(a=0), {})
+        assert difference.explain() == "['a']: 0 is only in the first object"
+
+    def test_strict_types_distinguishes_keys(self):
+        strict = Differ(strict_types=True)
+        assert strict(Counter({1: 1}), Counter({True: 1})) == Nested(
+            differences=[
+                ("[1]", Unequal(one=1, two=0)),
+                ("[True]", Unequal(one=0, two=1)),
+            ],
+        )
+        assert strict(Counter({1: 1}), Counter({1: 2})).explain() == (
+            "[1]: 1 != 2"
+        )
+        assert strict(Counter({1: 1}), Counter({1: 1})) is None
+        assert strict(Counter({1: 0}), Counter({True: 0})) is None
+        assert strict(Counter({1: 1}), Counter({1: 1, 2: 0})) is None
 
 
 class TestSequences:
@@ -568,12 +816,94 @@ class TestSequences:
             two=[0, 1],
         )
 
+    def test_ranges_do_not_materialize(self):
+        one, two = range(10**9), range(10**9 + 1)
+        assert diff(one, two) == Unequal(one=one, two=two)
+        assert diff(range(0, 0, 1), range(5, 2, 1)) is None
+        assert diff(range(0, 3, 2), range(0, 4, 2)) is None
+
     def test_a_subclass_is_still_a_list(self):
         class MyList(list):
             pass
 
         assert diff(MyList([1, 2]), [1, 2]) is None
         assert diff(MyList([1, 2]), [1, 9]).explain() == "[1]: 2 != 9"
+
+    def test_sibling_list_subclasses_are_comparable(self):
+        class LeftList(list):
+            pass
+
+        class RightList(list):
+            pass
+
+        assert diff(LeftList([1, 2]), RightList([1, 2])) is None
+        assert diff(LeftList([1, 2]), RightList([1, 9])).explain() == (
+            "[1]: 2 != 9"
+        )
+
+    def test_deques(self):
+        assert diff(deque([1, 2]), deque([1, 9])).explain() == "[1]: 2 != 9"
+        assert diff(deque([1]), [1]) == DifferentTypes(one=deque([1]), two=[1])
+
+    def test_user_list_against_list(self):
+        assert diff(UserList([1, 2]), [1, 2]) is None
+        assert diff(UserList([1, 2]), [1, 9]).explain() == "[1]: 2 != 9"
+        assert diff([1, 2], UserList([1, 9])).explain() == "[1]: 2 != 9"
+
+    def test_cyclic_user_list_against_cyclic_list(self):
+        one = UserList()
+        one.append(one)
+        two: list = []
+        two.append(two)
+        assert diff(one, two) is None
+
+    def test_named_tuples_use_field_names(self):
+        class Coords(NamedTuple):
+            x: int
+            y: int
+
+        assert diff(Coords(1, 2), Coords(1, 2)) is None
+        assert diff(Coords(1, 2), Coords(1, 9)).explain() == ".y: 2 != 9"
+
+    def test_different_named_tuple_types_still_compare_as_tuples(self):
+        class Left(NamedTuple):
+            x: int
+            y: int
+
+        class Right(NamedTuple):
+            x: int
+            y: int
+
+        assert diff(Left(1, 2), Right(1, 2)) is None
+        assert diff(Left(1, 2), Right(1, 9)).explain() == "[1]: 2 != 9"
+        assert diff(Left(1, 2), (1, 9)).explain() == "[1]: 2 != 9"
+
+    def test_named_tuple_with_custom_eq_falls_back_to_indices(self):
+        class CustomNT(NamedTuple):  # noqa: PLW1641
+            x: int
+            y: int
+
+            def __eq__(self, other):
+                return tuple.__eq__(self, other)
+
+        one, two = CustomNT(1, 2), CustomNT(1, 9)
+        assert (one == two) is False
+        assert diff(one, two).explain() == "[1]: 2 != 9"
+
+    def test_sequence_without_eq_is_left_alone(self):
+        class BareSequence(Sequence):
+            def __init__(self, items):
+                self._items = items
+
+            def __getitem__(self, index):
+                return self._items[index]  # pragma: no cover
+
+            def __len__(self):
+                return len(self._items)  # pragma: no cover
+
+        one, two = BareSequence([1]), BareSequence([1])
+        assert one != two
+        assert diff(one, two) == Unequal(one=one, two=two)
 
     def test_against_a_non_sequence(self):
         assert diff([1], 12) == Unequal(one=[1], two=12)
@@ -615,6 +945,22 @@ class TestSets:
     def test_against_a_non_set(self):
         assert diff({1}, 12) == Unequal(one={1}, two=12)
 
+    def test_dict_items_with_unhashable_values_do_not_crash(self):
+        one, two = {"a": [1]}.items(), {"a": [2]}.items()
+        assert diff(one, two) == Unequal(one=one, two=two)
+        assert diff({"a": [1]}.items(), {"a": [1]}.items()) is None
+        assert diff({"a": 1}.items(), {"a": 2}.items()) == Uncommon(
+            one={("a", 1)},
+            two={("a", 2)},
+        )
+
+    def test_strict_types_distinguishes_elements(self):
+        strict = Differ(strict_types=True)
+        assert strict({1, 2}, {True, 2}) == Uncommon(one={1}, two={True})
+        assert strict({1, 2}, {1, 2}) is None
+        one, two = {"a": [1]}.items(), {"a": [2]}.items()
+        assert strict(one, two) == Unequal(one=one, two=two)
+
 
 @define
 class Config:
@@ -628,10 +974,52 @@ class Secretive:
     hidden: int = field(eq=False)
 
 
+@define
+class CaseInsensitive:
+    name: str = field(eq=str.lower)
+
+
+@define(eq=False)
+class IdentityAttrs:
+    value: int
+
+
+@define
+class CustomEqAttrs:  # noqa: PLW1641
+    value: int
+
+    def __eq__(self, other):
+        return isinstance(other, CustomEqAttrs)
+
+
 @dataclass
 class Point:
     x: int
     y: int
+
+
+@dataclass
+class Vector:
+    x: int
+    y: int
+
+
+@dataclass(eq=False)
+class IdentityDataclass:
+    value: int
+
+
+@dataclass
+class CustomEqDataclass:  # noqa: PLW1641
+    value: int
+
+    def __eq__(self, other):
+        return isinstance(other, CustomEqDataclass)
+
+
+@dataclass(eq=False)
+class PointWithExtra(Point):
+    extra: int = 0
 
 
 @dataclass
@@ -656,6 +1044,42 @@ class TestFields:
 
     def test_dataclass_fields_excluded_from_comparison_are_ignored(self):
         assert diff(Tagged(1, "a"), Tagged(1, "b")) is None
+
+    def test_attrs_eq_key_is_respected(self):
+        assert diff(CaseInsensitive("Foo"), CaseInsensitive("foo")) is None
+        explanation = diff(
+            CaseInsensitive("Foo"),
+            CaseInsensitive("Bar"),
+        ).explain()
+        assert explanation == ".name: 'foo' != 'bar'"
+
+    def test_unrelated_dataclasses_with_same_fields_are_unequal(self):
+        one, two = Point(1, 2), Vector(1, 2)
+        assert one != two
+        assert diff(one, two) == Unequal(one=one, two=two)
+
+    def test_eq_false_classes_are_left_alone(self):
+        one, two = IdentityDataclass(1), IdentityDataclass(1)
+        assert diff(one, two) == Unequal(one=one, two=two)
+
+        a, b = IdentityAttrs(1), IdentityAttrs(1)
+        assert diff(a, b) == Unequal(one=a, two=b)
+
+    def test_custom_eq_classes_are_left_alone(self):
+        assert diff(CustomEqDataclass(1), CustomEqDataclass(2)) is None
+        assert diff(CustomEqAttrs(1), CustomEqAttrs(2)) is None
+
+    def test_inherited_generated_eq_only_compares_owners_fields(self):
+        assert diff(PointWithExtra(1, 2, 10), PointWithExtra(1, 2, 20)) is None
+        assert (
+            diff(
+                PointWithExtra(1, 2, 10),
+                PointWithExtra(1, 9, 10),
+            ).explain()
+            == ".y: 2 != 9"
+        )
+        one, two = PointWithExtra(1, 2, 10), Point(1, 2)
+        assert diff(one, two) == Unequal(one=one, two=two)
 
     def test_differing_classes_are_left_alone(self):
         one, two = Config(30, 3), Point(1, 2)
@@ -702,6 +1126,32 @@ class TestDifferentTypes:
         assert difference.reversed() == DifferentTypes(one="1", two=1)
 
 
+class TestDifferentOrder:
+    def test_explain(self):
+        difference = DifferentOrder(one=("a", "b"), two=("b", "a"))
+        assert difference.explain() == (
+            "different order: ['a', 'b'] != ['b', 'a']"
+        )
+
+    def test_reversed(self):
+        difference = DifferentOrder(one=("a", "b"), two=("b", "a"))
+        assert difference.reversed() == DifferentOrder(
+            one=("b", "a"),
+            two=("a", "b"),
+        )
+
+
+class TestText:
+    def test_explain_without_common_prefix(self):
+        assert Text(one="foo", two="bar").explain() == "'foo' != 'bar'"
+
+    def test_reversed(self):
+        assert Text(one="foobar", two="foobaz").reversed() == Text(
+            one="foobaz",
+            two="foobar",
+        )
+
+
 class TestOnlyIn:
     def test_one_explain(self):
         explanation = OnlyInOne(value=12).explain()
@@ -723,8 +1173,16 @@ class TestUncommon:
         difference = Uncommon(one={1}, two={2})
         assert difference.reversed() == Uncommon(one={2}, two={1})
 
+    def test_empty_is_rejected(self):
+        with pytest.raises(ValueError, match="at least one"):
+            Uncommon(one=(), two=())
+
 
 class TestNested:
+    def test_empty_is_rejected(self):
+        with pytest.raises(ValueError, match="at least one"):
+            Nested(differences=())
+
     def test_iteration(self):
         inner = Unequal(one=1, two=2)
         nested = Nested(differences=[("['a']", inner)])

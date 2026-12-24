@@ -26,6 +26,16 @@ class TestTestCase(diff.unittest.TestCase, TestCase):
     def test_assertEqual_overridden_msg(self):
         self.assertFails(1, 2, msg="foo", expected="foo")
 
+    def test_assertEqual_positional_msg(self):
+        self.assertFails(1, 2, "foo", expected="foo")
+
+    def test_assertEqual_longMessage(self):
+        with TestCase.assertRaises(self, self.failureException) as e:
+            self.addCleanup(setattr, self, "longMessage", self.longMessage)
+            self.longMessage = True
+            self.assertEqual(1, 2, "foo")
+        TestCase.assertEqual(self, str(e.exception), "1 != 2 : foo")
+
     def test_assertEqual_disagreeing_eq_and_diff(self):
         """
         A type whose ``__eq__`` and ``__diff__`` do not agree.

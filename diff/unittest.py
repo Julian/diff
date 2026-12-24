@@ -14,16 +14,19 @@ class TestCase(_UnittestTestCase):
     A `unittest.TestCase` which shows failure diff messages using this library.
     """
 
-    def assertEqual(self, first: Any, second: Any, *args: Any, **kwargs: Any):
+    def assertEqual(
+        self,
+        first: Any,
+        second: Any,
+        msg: Any = None,
+    ) -> None:
         """
         Compare the two objects showing a diff if they're unexpectedly unequal.
         """
         try:
-            super().assertEqual(first, second, *args, **kwargs)
+            super().assertEqual(first, second, msg=msg)
         except self.failureException:
-            if "msg" in kwargs:
-                raise
             difference = diff(first, second)
             if difference is None:  # __eq__ and __diff__ disagree.
                 raise
-            self.fail(difference.explain())
+            self.fail(self._formatMessage(msg, difference.explain()))

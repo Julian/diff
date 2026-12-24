@@ -5,10 +5,12 @@ A diff protocol for arbitrary Python objects.
 from diff._diff import Differ, diff, eq_from_diff
 from diff._differences import (
     Constant,
+    DifferentOrder,
     DifferentTypes,
     Nested,
     OnlyInOne,
     OnlyInTwo,
+    Text,
     Uncommon,
     Unequal,
 )
@@ -19,11 +21,13 @@ __all__ = [
     "Diffable",
     "Differ",
     "Difference",
+    "DifferentOrder",
     "DifferentTypes",
     "Implementation",
     "Nested",
     "OnlyInOne",
     "OnlyInTwo",
+    "Text",
     "Uncommon",
     "Unequal",
     "diff",

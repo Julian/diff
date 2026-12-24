@@ -10,6 +10,7 @@ inspected, walked or re-rendered rather than only printed.
 
 from __future__ import annotations
 
+from difflib import ndiff
 from textwrap import indent
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,16 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
     from diff._protocols import Difference
+
+
+def _common_prefix_length(one: str, two: str) -> int:
+    """
+    The length of the longest common prefix of two strings.
+    """
+    for index, (first, second) in enumerate(zip(one, two)):
+        if first != second:
+            return index
+    return min(len(one), len(two))
 
 
 @frozen
@@ -97,6 +108,71 @@ class DifferentTypes:
 
 
 @frozen
+class DifferentOrder:
+    """
+    Two ordered collections with equal contents in a different order.
+    """
+
+    _one: tuple[Any, ...] = field(converter=tuple, alias="one")
+    _two: tuple[Any, ...] = field(converter=tuple, alias="two")
+
+    def explain(self) -> str:
+        """
+        Show the two orderings side by side.
+        """
+        return f"different order: {list(self._one)!r} != {list(self._two)!r}"
+
+    def reversed(self) -> DifferentOrder:
+        """
+        Swap the two orderings.
+        """
+        return DifferentOrder(one=self._two, two=self._one)
+
+
+@frozen
+class Text:
+    """
+    Two strings which differ.
+
+    Multiline strings are explained line by line (switching to escaped
+    lines whenever the strings differ solely in line endings). One-line
+    strings point at the index where they first diverge.
+    """
+
+    _one: str = field(alias="one")
+    _two: str = field(alias="two")
+
+    def explain(self) -> str:
+        """
+        Explain how the two strings differ.
+        """
+        one_lines = self._one.splitlines()
+        two_lines = self._two.splitlines()
+        if len(one_lines) > 1 or len(two_lines) > 1:
+            if one_lines == two_lines:
+                one_lines = [
+                    repr(line) for line in self._one.splitlines(keepends=True)
+                ]
+                two_lines = [
+                    repr(line) for line in self._two.splitlines(keepends=True)
+                ]
+            return "\n".join(
+                line.rstrip("\n") for line in ndiff(one_lines, two_lines)
+            )
+
+        common = _common_prefix_length(self._one, self._two)
+        if not common:
+            return f"{self._one!r} != {self._two!r}"
+        return f"{self._one!r} != {self._two!r} (differing at index {common})"
+
+    def reversed(self) -> Text:
+        """
+        Swap the two strings.
+        """
+        return Text(one=self._two, two=self._one)
+
+
+@frozen
 class OnlyInOne:
     """
     Something present in the first object and missing from the second.
@@ -147,6 +223,11 @@ class Uncommon:
     _one: frozenset[Any] = field(converter=frozenset, alias="one")
     _two: frozenset[Any] = field(converter=frozenset, alias="two")
 
+    def __attrs_post_init__(self) -> None:
+        if not self._one and not self._two:
+            message = "Uncommon requires at least one differing element."
+            raise ValueError(message)
+
     def explain(self) -> str:
         """
         Show what each collection has to itself.
@@ -180,6 +261,11 @@ class Nested:
         converter=tuple,
         alias="differences",
     )
+
+    def __attrs_post_init__(self) -> None:
+        if not self._differences:
+            message = "Nested requires at least one difference."
+            raise ValueError(message)
 
     def __iter__(self) -> Iterator[tuple[str, Difference]]:
         return iter(self._differences)

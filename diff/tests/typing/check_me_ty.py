@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, assert_type
 
-from diff import Constant, Difference, diff
+from diff import Constant, Diffable, Difference, diff
 
 if TYPE_CHECKING:
     from types import NotImplementedType
@@ -45,7 +45,9 @@ class MayDecline:
         return None
 
 
-assert_type(diff(MayDecline(), 12), Constant | None)
+may_decline: Diffable[Constant] = MayDecline()
+assert_type(diff(may_decline, 12), Difference | None)
+assert_type(diff(MayDecline(), 12), Difference | None)
 
 
 class NotDiffableAtAll:
