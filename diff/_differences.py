@@ -32,6 +32,46 @@ def _common_prefix_length(one: str, two: str) -> int:
     return min(len(one), len(two))
 
 
+def _indented_block(one: str, two: str) -> str | None:
+    """
+    Describe a single block shifted by the same number of spaces or tabs.
+    """
+    side = "second"
+    if len(one) > len(two):
+        one, two = two, one
+        side = "first"
+
+    first = last = 0
+    prefix = ""
+    lines = zip(
+        one.splitlines(keepends=True),
+        two.splitlines(keepends=True),
+        strict=True,
+    )
+    for number, (before, after) in enumerate(lines, 1):
+        if before == after:
+            continue
+        if not first:
+            first = number
+            character = "\t" if after.startswith("\t") else " "
+            prefix = character * (len(after) - len(before))
+        elif number != last + 1:
+            return None
+        if not before.strip() or after != prefix + before:
+            return None
+        last = number
+
+    if first == last:
+        return None
+    unit = "tab" if prefix.startswith("\t") else "space"
+    if len(prefix) != 1:
+        unit += "s"
+    return (
+        f"lines {first}-{last} have {len(prefix)} extra leading "
+        f"{unit} in the {side} string"
+    )
+
+
 @frozen
 class Constant:
     """
@@ -134,7 +174,8 @@ class Text:
     """
     Two strings which differ.
 
-    Multiline strings are explained line by line (switching to escaped
+    A uniformly indented block is described by its line range and shift.
+    Other multiline strings are explained line by line (switching to escaped
     lines whenever the strings differ solely in line endings). One-line
     strings point at the index where they first diverge.
     """
@@ -156,6 +197,10 @@ class Text:
                 two_lines = [
                     repr(line) for line in self._two.splitlines(keepends=True)
                 ]
+            elif len(one_lines) == len(two_lines):
+                block = _indented_block(self._one, self._two)
+                if block is not None:
+                    return block
             return "\n".join(
                 line.rstrip("\n") for line in ndiff(one_lines, two_lines)
             )

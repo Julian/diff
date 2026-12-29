@@ -598,6 +598,40 @@ class Version:
 
 
 class TestStrings:
+    def test_indented_block(self):
+        one = "if ready:\n  first()\n  if ok:\n    second()\ndone()"
+        two = "if ready:\n    first()\n    if ok:\n      second()\ndone()"
+
+        difference = diff(one, two)
+        assert difference.explain() == (
+            "lines 2-4 have 2 extra leading spaces in the second string"
+        )
+        assert difference.reversed().explain() == (
+            "lines 2-4 have 2 extra leading spaces in the first string"
+        )
+
+    def test_indented_block_with_tabs(self):
+        difference = diff("a\r\nb\r\n", "\ta\r\n\tb\r\n")
+        assert difference.explain() == (
+            "lines 1-2 have 1 extra leading tab in the second string"
+        )
+
+    @pytest.mark.parametrize(
+        "two",
+        [
+            " a\nb\nc",  # Only one line changed.
+            " a\nb\n c",  # Separate changes.
+            " a\n  b\nc",  # Uneven indentation.
+            " a\n B\nc",  # Changed content.
+            " a\n b\nc\n",  # A new trailing newline.
+            " a\n b",  # A deleted line.
+        ],
+    )
+    def test_other_changes_still_show_the_line_diff(self, two):
+        lines = diff("a\nb\nc", two).explain().splitlines()
+        assert "- a" in lines
+        assert "+  a" in lines
+
     def test_multiline(self):
         one = "foo\nbar\nbaz"
         two = "foo\nquux\nbaz"
